@@ -23,6 +23,9 @@ from homeassistant.helpers.entity import Entity
 SCAN_INTERVAL = timedelta(minutes=3)
 _LOGGER = logging.getLogger(__name__)
 
+def write_file(path, content):
+    with open(path, 'wb') as f:
+        f.write(content)
 
 async def fetch(session, url, self, ssl, content):
     try:
@@ -326,14 +329,14 @@ class PlexRecentlyAddedSensor(Entity):
                         fanart_image = await request(image_url(
                             self, True, fanart, self.resolution), self, True, True)
                         if fanart_image:
-                            open(fanart_jpg, 'wb').write(fanart_image)
+                            await hass.async_add_executor_job(write_file, fanart_jpg, fanart_image)
                         else:
                             pass
                     if not os.path.isfile(poster_jpg):
                         poster_image = await request(image_url(
                             self, True, poster, self.resolution), self, True, True)
                         if poster_image:
-                            open(poster_jpg, 'wb').write(poster_image)
+                            await hass.async_add_executor_job(write_file, poster_jpg, poster_image)
                         else:
                             continue
         else:
