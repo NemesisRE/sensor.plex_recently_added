@@ -44,6 +44,28 @@ async def request(url, self, content=False, ssl=False):
         return await fetch(session, url, self, ssl, content)
 
 
+def _list_image_dir(directory):
+    """Create the image directory if needed and list its files.
+
+    Blocking, run in the executor.
+    """
+    if not os.path.exists(directory):
+        os.makedirs(directory, mode=0o777)
+    return os.listdir(directory)
+
+
+def _remove_files(paths):
+    """Remove files. Blocking, run in the executor."""
+    for path in paths:
+        os.remove(path)
+
+
+def _write_file(path, data):
+    """Write bytes to a file. Blocking, run in the executor."""
+    with open(path, 'wb') as file:
+        file.write(data)
+
+
 CONF_DL_IMAGES = 'download_images'
 DEFAULT_NAME = 'Plex Recently Added'
 CONF_SERVER = 'server_name'
@@ -120,6 +142,7 @@ class PlexRecentlyAddedSensor(Entity):
         self.card_json = []
         self.api_json = []
         self.data = [{1}]
+        self._local_images = set()
 
     @property
     def name(self):
@@ -204,12 +227,13 @@ class PlexRecentlyAddedSensor(Entity):
                 else:
                     continue
                 if self.dl_images:
-                    if os.path.isfile(self.img.format('www', 'p', key)):
+                    """Use the file list from async_update, no disk access"""
+                    if 'p{}.jpg'.format(key) in self._local_images:
                         card_item['poster'] = self.img_url.format('/local',
                                                                   'p', key)
                     else:
                         continue
-                    if os.path.isfile(self.img.format('www', 'f', key)):
+                    if 'f{}.jpg'.format(key) in self._local_images:
                         card_item['fanart'] = self.img_url.format('/local',
                                                                   'f', key)
                     else:
@@ -283,13 +307,14 @@ class PlexRecentlyAddedSensor(Entity):
         data_ids = media_ids(self.data, True)
         if self.dl_images:
             directory = self.conf_dir + 'www' + self._dir
-            if not os.path.exists(directory):
-                os.makedirs(directory, mode=0o777)
+            """File system access runs in the executor, not the event loop"""
+            dir_files = await self.hass.async_add_executor_job(
+                _list_image_dir, directory)
+            existing = set(dir_files)
 
             """Make list of images in dir that use our naming scheme"""
             dir_re = re.compile(r'[pf]\d+\.jpg')  # p1234.jpg or f1234.jpg
-            dir_images = list(filter(dir_re.search,
-                                     os.listdir(directory)))
+            dir_images = list(filter(dir_re.search, dir_files))
             dir_ids = [file[1:-4] for file in dir_images]
             dir_ids.sort(key=int)
 
@@ -298,9 +323,12 @@ class PlexRecentlyAddedSensor(Entity):
                 self.change_detected = True  # Tell attributes to update
                 self.data = self.api_json
                 """Remove images not in list"""
-                for file in dir_images:
-                    if not any(str(ids) in file for ids in data_ids):
-                        os.remove(directory + file)
+                stale = [file for file in dir_images
+                         if not any(str(ids) in file for ids in data_ids)]
+                if stale:
+                    await self.hass.async_add_executor_job(
+                        _remove_files, [directory + file for file in stale])
+                    existing.difference_update(stale)
                 """Retrieve image from Plex if it doesn't exist"""
                 for media in self.data:
                     if 'type' not in media:
@@ -314,24 +342,27 @@ class PlexRecentlyAddedSensor(Entity):
                     else:
                         _LOGGER.error("Media type: %s", media['type'])
                         continue
-                    poster_jpg = '{}p{}.jpg'.format(directory,
-                                                    media['ratingKey'])
-                    fanart_jpg = '{}f{}.jpg'.format(directory,
-                                                    media['ratingKey'])
-                    if not os.path.isfile(fanart_jpg):
+                    poster_name = 'p{}.jpg'.format(media['ratingKey'])
+                    fanart_name = 'f{}.jpg'.format(media['ratingKey'])
+                    if fanart_name not in existing:
                         fanart_image = await request(image_url(
                             self, True, fanart, self.resolution), self, True, True)
                         if fanart_image:
-                            open(fanart_jpg, 'wb').write(fanart_image)
-                        else:
-                            pass
-                    if not os.path.isfile(poster_jpg):
+                            await self.hass.async_add_executor_job(
+                                _write_file, directory + fanart_name,
+                                fanart_image)
+                            existing.add(fanart_name)
+                    if poster_name not in existing:
                         poster_image = await request(image_url(
                             self, True, poster, self.resolution), self, True, True)
                         if poster_image:
-                            open(poster_jpg, 'wb').write(poster_image)
+                            await self.hass.async_add_executor_job(
+                                _write_file, directory + poster_name,
+                                poster_image)
+                            existing.add(poster_name)
                         else:
                             continue
+            self._local_images = existing
         else:
             """Update if media items have changed"""
             if api_ids != data_ids:
